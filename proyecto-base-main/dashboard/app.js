@@ -68,8 +68,9 @@ const CREATE_TRANSACTION = `
   }
 `;
 
-async function graphql(query, variables = {}) {
+async function graphql(query, variables = {}, signal) {
   const response = await fetch("/graphql", {
+    signal,
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -82,6 +83,31 @@ async function graphql(query, variables = {}) {
     throw new Error(payload.errors?.[0]?.message ?? `HTTP ${response.status}`);
   }
   return payload.data;
+}
+
+// --- Control de respuestas fuera de orden (TODO EXAMEN 4) -------------------
+// Estrategia: AbortController + número de secuencia.
+//  - Cada consulta nueva cancela con abort() la anterior (ahorra red y evita
+//    que su respuesta llegue siquiera a JavaScript).
+//  - Además, cada consulta guarda su número de secuencia y, al terminar, solo
+//    pinta si sigue siendo la MÁS RECIENTE. Es la red de seguridad por si la
+//    respuesta ya había llegado y estaba esperando en la cola de microtareas
+//    cuando se pidió la siguiente, caso en el que abort() ya no sirve.
+let activeController = null;
+let latestRequestId = 0;
+
+function beginRequest() {
+  if (activeController) activeController.abort();
+  activeController = new AbortController();
+  const requestId = ++latestRequestId;
+  return {
+    signal: activeController.signal,
+    isLatest: () => requestId === latestRequestId,
+  };
+}
+
+function isAbort(error) {
+  return error?.name === "AbortError";
 }
 
 function setStatus(message, isError = false) {
@@ -97,10 +123,14 @@ function formatMoney(value) {
 }
 
 async function loadAccounts() {
+  // Cambiar de sesión también invalida cualquier consulta en vuelo de la sesión
+  // anterior: sus datos pertenecen a otra empresa y no deben pintarse.
+  const request = beginRequest();
   setStatus("Cargando cuentas…");
   elements.account.innerHTML = "";
   try {
-    const data = await graphql(ACCOUNTS_QUERY);
+    const data = await graphql(ACCOUNTS_QUERY, {}, request.signal);
+    if (!request.isLatest()) return;
     for (const account of data.accounts) {
       const option = document.createElement("option");
       option.value = account.id;
@@ -108,11 +138,14 @@ async function loadAccounts() {
       elements.account.append(option);
     }
     if (data.accounts.length === 0) {
+      clearDashboard();
       setStatus("La sesión no tiene cuentas disponibles.");
       return;
     }
     await loadSeries();
   } catch (error) {
+    // Cancelación o respuesta obsoleta: NO es un error; no se toca la pantalla.
+    if (isAbort(error) || !request.isLatest()) return;
     setStatus(error.message, true);
     clearDashboard();
   }
@@ -120,6 +153,7 @@ async function loadAccounts() {
 
 async function loadSeries() {
   if (!elements.account.value) return;
+  const request = beginRequest();
   const requestedAccount = elements.account.value;
   const requestedFrom = elements.fromDate.value;
   const requestedTo = elements.toDate.value;
@@ -127,20 +161,26 @@ async function loadSeries() {
 
   setStatus(`Consultando ${requestedFrom} a ${requestedTo}…`);
   try {
-    const data = await graphql(SERIES_QUERY, {
-      accountId: requestedAccount,
-      fromDate: requestedFrom,
-      toDate: requestedTo,
-      delayMs,
-    });
+    const data = await graphql(
+      SERIES_QUERY,
+      {
+        accountId: requestedAccount,
+        fromDate: requestedFrom,
+        toDate: requestedTo,
+        delayMs,
+      },
+      request.signal,
+    );
 
-    // TODO EXAMEN 4 — RESPUESTAS FUERA DE ORDEN
-    // Si una petición lenta termina después que otra más reciente, este código
-    // pinta datos obsoletos. Implementa una estrategia y explica en README.md
-    // por qué elegiste AbortController, un número de secuencia u otra opción.
+    // Si mientras esperábamos se pidió otra consulta, esta respuesta es
+    // obsoleta: se descarta sin pintar y sin tocar el estado.
+    if (!request.isLatest()) return;
     renderSeries(data.accountFinancialSeries);
     setStatus(`Actualizado: ${data.accountFinancialSeries.accountName}.`);
   } catch (error) {
+    // Una petición cancelada (AbortError) u obsoleta no es un fallo: si entrara
+    // al clearDashboard() borraría el resultado de la petición más reciente.
+    if (isAbort(error) || !request.isLatest()) return;
     setStatus(error.message, true);
     clearDashboard();
   }
