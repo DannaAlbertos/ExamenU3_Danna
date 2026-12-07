@@ -133,6 +133,8 @@ def create_transaction(
     except InvalidOperation as error:
         raise ValidationError("Importe inválido") from error
 
+    if not amount.is_finite():
+        raise ValidationError("Importe inválido")
     if amount <= 0 or amount.as_tuple().exponent < -2:
         raise ValidationError("El importe debe ser positivo y tener máximo dos decimales")
     if not idempotency_key.strip():
