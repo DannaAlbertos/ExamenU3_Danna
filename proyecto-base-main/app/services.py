@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 
 from .auth import require_permission
@@ -16,6 +16,11 @@ from .models import (
 )
 from .store import Store
 
+def _signed_amount(transaction: Transaction) -> Decimal:
+    """Net con signo: los ingresos suman y los egresos restan."""
+    if transaction.transaction_type == "INCOME":
+        return transaction.amount
+    return -transaction.amount
 
 def get_account_for_session(
     store: Store,
@@ -52,31 +57,38 @@ def build_financial_series(
     account = get_account_for_session(store, session, account_id)
     transactions = store.list_transactions(account.id)
 
-    # TODO EXAMEN 2 — INVARIANTES DE LA SERIE FINANCIERA
-    # La implementación actual tiene tres defectos intencionales:
-    #   - ignora movimientos activos anteriores al período;
-    #   - incluye movimientos inactivos;
-    #   - omite los días sin movimientos.
-    # El último balance debe coincidir con:
-    # openingBalance + suma de net del período.
+    zero = Decimal("0.00")
+
+    # Saldo inicial = saldo base + net de los movimientos ACTIVOS anteriores a
+    # from_date. Los movimientos inactivos no participan en ningún cálculo.
+    active = [t for t in transactions if t.is_active]
     opening_balance = account.opening_balance
-    by_day: dict[date, dict[str, Decimal]] = defaultdict(
-        lambda: {"income": Decimal("0.00"), "expense": Decimal("0.00")}
-    )
+    for transaction in active:
+        if transaction.transaction_date < from_date:
+            opening_balance += _signed_amount(transaction)
 
-    for transaction in transactions:
+    # Totales por día, solo del período (ambos extremos incluidos).
+    income_by_day: dict[date, Decimal] = {}
+    expense_by_day: dict[date, Decimal] = {}
+    for transaction in active:
         if from_date <= transaction.transaction_date <= to_date:
-            bucket = by_day[transaction.transaction_date]
-            if transaction.transaction_type == "INCOME":
-                bucket["income"] += transaction.amount
-            else:
-                bucket["expense"] += transaction.amount
+            target = (
+                income_by_day
+                if transaction.transaction_type == "INCOME"
+                else expense_by_day
+            )
+            day = transaction.transaction_date
+            target[day] = target.get(day, zero) + transaction.amount
 
+    # Una fila por cada día de from_date a to_date, incluso sin movimientos.
+    # Se itera por desplazamiento (from_date + n días) y no con "while día <=
+    # to_date", para no desbordar date.max cuando to_date es la última fecha.
     balance = opening_balance
     points: list[FinancialPoint] = []
-    for current_date in sorted(by_day):
-        income = by_day[current_date]["income"]
-        expense = by_day[current_date]["expense"]
+    for offset in range((to_date - from_date).days + 1):
+        current_date = from_date + timedelta(days=offset)
+        income = income_by_day.get(current_date, zero)
+        expense = expense_by_day.get(current_date, zero)
         net = income - expense
         balance += net
         points.append(
